@@ -3,6 +3,7 @@
 A mount for the 32-key Stream Deck Module, with related software.
 
 - `cad/`: the assembly as STEP, the printed plates as STL, and G-code for a Prusa MK3S
+- `icons/`: button icons as PNG, with their Photoshop sources
 - `companion-module-samsung-smarttv/`: Companion module for Samsung TVs, as a Git submodule
 
 ## Setup
@@ -71,7 +72,9 @@ python .githooks/step_scrub.py path/to/file.step    # scrub in place
 
 - **Commit metadata.** Git records your name, email and time zone in every commit.
 - **Other file types.** Native CAD files (`.SLDPRT`, `.SLDASM`) contain usernames and
-  full paths. G-code contains the slicer version and time. The hook ignores both.
+  full paths. G-code contains the slicer version and time. Photoshop files contain network
+  printer paths and time zones, and Photoshop adds them back on every save. The hook
+  ignores all of these.
 - **Part names that identify you in ways it cannot know.** It prints the names it keeps
   (up to 12), so read them.
 - **The kind of CAD program.** Record order and number formatting still hint at which

@@ -13,7 +13,11 @@ __pycache__/
 /cad/Stream Deck Module STP for 32 Keys-1/
 /cad/raspberry-pi-4-5-poe-case-model_files/
 
-# Not yet reviewed for identifying metadata. Remove a line once it is checked.
+# Photoshop saves network printer paths, time zones and IDs in every PSD.
+# Only files that have been cleaned are listed as exceptions.
 *.psd
-/icons/
+!/icons/bluetooth.psd
+!/icons/chromecast.psd
+
+# Not yet reviewed for identifying metadata. Remove a line once it is checked.
 /bluetooth*
