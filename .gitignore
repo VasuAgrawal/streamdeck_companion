@@ -1,1 +1,19 @@
 __pycache__/
+
+# SolidWorks files and their "~$" lock files contain usernames and full paths.
+# Export to STEP instead; the pre-commit hook scrubs it.
+*.SLD*
+*.sld*
+~$*
+
+# Archives can carry time zones and stale or unreviewed files.
+*.zip
+
+# Third-party downloads. Get these from their original source.
+/cad/Stream Deck Module STP for 32 Keys-1/
+/cad/raspberry-pi-4-5-poe-case-model_files/
+
+# Not yet reviewed for identifying metadata. Remove a line once it is checked.
+*.psd
+/icons/
+/bluetooth*
