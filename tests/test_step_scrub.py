@@ -1,4 +1,4 @@
-"""Tests for the STEP pre-commit hook. Run: python -m unittest discover -s tests"""
+"""Tests for the hook and the STEP scrubber. Run: python -m unittest discover -s tests"""
 
 import gzip
 import os
@@ -15,7 +15,8 @@ HOOKS = os.path.join(ROOT, ".githooks")
 sys.dont_write_bytecode = True
 sys.path.insert(0, HOOKS)
 
-from step_scrub import ScrubError, decode_string, scrub  # noqa: E402
+from scrub_common import ScrubError  # noqa: E402
+from scrub_step import decode_string, scrub_step as scrub  # noqa: E402
 
 # Everything marked SECRET, and every date or time, must be gone afterwards.
 SAMPLE = r"""ISO-10303-21;
@@ -168,8 +169,8 @@ class FailClosedTests(unittest.TestCase):
                 scrub(data)
 
 
-class HookTests(unittest.TestCase):
-    """Run the real hook through real commits in a throwaway repository."""
+class HookTestCase(unittest.TestCase):
+    """A throwaway repository with the real hook turned on."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -213,10 +214,16 @@ class HookTests(unittest.TestCase):
         with open(os.path.join(self.repo, name), "rb") as f:
             return f.read()
 
-    def assertCommittedClean(self, name):
-        blob = subprocess.run(("git", "cat-file", "blob", f"HEAD:{name}"), cwd=self.repo,
+    def committed(self, name):
+        return subprocess.run(("git", "cat-file", "blob", f"HEAD:{name}"), cwd=self.repo,
                               env=self.env, stdout=subprocess.PIPE, check=True).stdout
-        self.assertEqual(blob, scrub(sample()).data)
+
+
+class HookTests(HookTestCase):
+    """Run the real hook through real commits."""
+
+    def assertCommittedClean(self, name):
+        self.assertEqual(self.committed(name), scrub(sample()).data)
 
     def test_first_commit_is_scrubbed_and_leaves_a_clean_tree(self):
         names = ["a.STEP", "sub dir/b [1].stp", "caf\u00e9.p21"]
@@ -224,7 +231,7 @@ class HookTests(unittest.TestCase):
             self.write(name, sample().replace(b"\n", b"\r\n"))
         self.git("add", ".")
         out = self.git("commit", "-m", "x")
-        self.assertIn("kept part names: bracket", out)
+        self.assertIn("kept names: bracket", out)
         for name in names:
             self.assertCommittedClean(name)
             self.assertNotIn(b"SECRET", self.read(name))
@@ -284,7 +291,7 @@ class HookTests(unittest.TestCase):
                 self.git("rm", "-q", "-f", name)
 
     def test_extra_terms_from_git_config(self):
-        self.git("config", "--add", "stepscrub.term", "Initech")
+        self.git("config", "--add", "scrub.term", "Initech")
         self.write("a.step", product("INITECH bracket"))
         self.git("add", ".")
         self.assertIn("initech", self.git("commit", "-m", "x", ok=False))
@@ -309,9 +316,13 @@ class HookTests(unittest.TestCase):
         self.write("notes.txt", b"x")
         self.git("add", "notes.txt")
         self.git("commit", "-m", "x", env=env)
-        self.write("a b.STEP", sample())
-        self.git("add", ".")
-        self.assertIn("Python 3.8+ is needed", self.git("commit", "-m", "y", ok=False, env=env))
+        for name in ("a b.STEP", "a.stpz", "a.png", "a.PSD", "a.psb"):
+            with self.subTest(name):
+                self.write(name, sample())
+                self.git("add", name)
+                self.assertIn("Python 3.8+ is needed",
+                              self.git("commit", "-m", "y", ok=False, env=env))
+                self.git("rm", "-q", "-f", name)
 
 
 class RealExportTests(unittest.TestCase):

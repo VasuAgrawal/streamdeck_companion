@@ -1,29 +1,13 @@
-#!/usr/bin/env python3
 """Strip identifying metadata from STEP (ISO 10303-21) files.
-
-    step_scrub.py --staged         scrub staged STEP files (used by pre-commit)
-    step_scrub.py --check FILE...  exit 1 if any file still needs scrubbing
-    step_scrub.py FILE...          scrub files in place
 
 This works from an allowlist, not a list of known-bad fields. The header is
 rebuilt from scratch, and text in the body survives only if it is a constant
 defined by the STEP standards or the name of a part. Geometry is never touched.
-Anything that cannot be fully parsed is an error, so it blocks the commit.
-
-See the README for what this does not cover. Standard library only.
 """
 
-import argparse
-import os
 import re
-import socket
-import subprocess
-import sys
 
-# Compressed and XML variants are listed so that they are refused, not ignored.
-STEP_SUFFIXES = (
-    ".step", ".stp", ".p21", ".stpnc", ".stpz", ".stpx", ".stpxz", ".stpa",
-)
+from scrub_common import Result, ScrubError, find_identity
 
 # Entity -> argument positions holding a part or instance name. These are kept,
 # because without them an assembly is a tree of anonymous solids, but they are
@@ -109,24 +93,7 @@ TOKEN = re.compile(
     """,
     re.X | re.I)
 
-IDENTITY_PATTERNS = (
-    ("a file path", re.compile(r"[A-Za-z]:[\\/]|\\\\\w|/(?:home|Users|mnt|media|Volumes)/")),
-    ("an email address", re.compile(r"[\w.+-]+@[\w-]+\.\w")),
-    ("a URL", re.compile(r"\w://|\bwww\.", re.I)),
-)
-
 EPOCH = "1970-01-01T00:00:00"
-
-
-class ScrubError(Exception):
-    """The file cannot be shown to be clean, so it must not be committed."""
-
-
-class Result:
-    def __init__(self, data, names, removed):
-        self.data = data        # scrubbed bytes
-        self.names = names      # part names that were kept
-        self.removed = removed  # distinct text values that were dropped
 
 
 def decode_string(token):
@@ -170,22 +137,7 @@ def neutral_date_args(entity, args):
     return ",".join(out)
 
 
-def find_identity(text, terms):
-    """Return a description of the first identifying thing in text, or None."""
-    for label, pattern in IDENTITY_PATTERNS:
-        if pattern.search(text):
-            return label
-    for term in terms:
-        # Three-letter terms must stand alone, or "Sam" would reject "sample".
-        pattern = re.escape(term)
-        if len(term) < 4:
-            pattern = rf"(?<![^\W\d_]){pattern}(?![^\W\d_])"
-        if re.search(pattern, text, re.I):
-            return f"the local identity term {term!r}"
-    return None
-
-
-def scrub(data, terms=()):
+def scrub_step(data, terms=()):
     """Scrub the bytes of one STEP file. Raises ScrubError if that is unsafe."""
     # latin-1 maps every byte to one character, so untouched text round-trips.
     text = data.decode("latin-1")
@@ -295,127 +247,3 @@ def scrub(data, terms=()):
     result = newline.join((head, body, tail)).encode("latin-1")
     boring = ("", "NONE", EPOCH)
     return Result(result, names, [r for r in removed if r.strip() not in boring])
-
-
-def git(*args, stdin=None):
-    return subprocess.run(
-        ("git",) + args, input=stdin, stdout=subprocess.PIPE, check=True).stdout
-
-
-def local_identity_terms():
-    """Collect names for this user and machine, to look for in part names."""
-    def config(*args):
-        r = subprocess.run(("git", "config") + args, stdout=subprocess.PIPE)
-        return r.stdout.decode("utf-8", "replace").split("\n")
-
-    full_name = config("user.name")[0]
-    email = config("user.email")[0]
-    terms = [full_name, *full_name.split(), email, email.split("@")[0]]
-    terms += [os.environ.get(v, "") for v in ("USER", "LOGNAME", "USERNAME", "COMPUTERNAME")]
-    terms += [os.path.basename(os.path.expanduser("~")), socket.gethostname()]
-    terms += config("--get-all", "stepscrub.term")
-    return sorted({t.strip().lower() for t in terms if len(t.strip()) >= 3})
-
-
-def is_step(path):
-    return path.lower().endswith(STEP_SUFFIXES)
-
-
-def log(message):
-    print(f"step-scrub: {message}", file=sys.stderr)
-
-
-def summarize(path, result):
-    def listing(items, limit=12):
-        items = [ascii(i)[1:-1] for i in items]
-        more = f" (+{len(items) - limit} more)" if len(items) > limit else ""
-        return ", ".join(items[:limit]) + more
-
-    log(f"{path}: scrubbed")
-    if result.removed:
-        log(f"  removed text: {listing(result.removed)}")
-    if result.names:
-        log(f"  kept part names: {listing(result.names)}")
-
-
-def scrub_staged():
-    """Scrub the staged copy of each STEP file, which is what gets committed."""
-    os.environ["GIT_LITERAL_PATHSPECS"] = "1"
-    fields = git("diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames",
-                 "--diff-filter=ACMT").split(b"\0")
-    terms = None
-    changes, failed = [], False
-    for info, raw_path in zip(fields[0::2], fields[1::2]):
-        path = os.fsdecode(raw_path)
-        mode, sha = info.split()[1], info.split()[3]
-        if not is_step(path) or mode == b"160000":  # 160000 is a submodule
-            continue
-        if terms is None:
-            terms = local_identity_terms()
-        try:
-            found = find_identity(path, terms)
-            if found:
-                raise ScrubError(f"the file's path contains {found}")
-            old = git("cat-file", "blob", sha.decode())
-            result = scrub(old, terms)
-        except ScrubError as e:
-            log(f"{path}: BLOCKED: {e}")
-            failed = True
-            continue
-        if result.data != old:
-            changes.append((mode, raw_path, path, result))
-    if failed:
-        log("commit blocked; nothing was changed")
-        return 1
-
-    for mode, raw_path, path, result in changes:
-        # Leave the working copy alone if it has edits that are not staged.
-        in_sync = subprocess.run(("git", "diff", "--quiet", "--", path)).returncode == 0
-        sha = git("hash-object", "-w", "--stdin", stdin=result.data).strip()
-        git("update-index", "-z", "--index-info",
-            stdin=mode + b" " + sha + b"\t" + raw_path + b"\0")
-        summarize(path, result)
-        if in_sync:
-            git("checkout-index", "-f", "-u", "--", path)
-        else:
-            log("  working copy has unstaged changes, so only the staged copy was scrubbed")
-    return 0
-
-
-def scrub_files(paths, check):
-    terms = local_identity_terms()
-    status = 0
-    for path in paths:
-        with open(path, "rb") as f:
-            old = f.read()
-        try:
-            result = scrub(old, terms)
-        except ScrubError as e:
-            log(f"{path}: ERROR: {e}")
-            status = 1
-            continue
-        if result.data == old:
-            log(f"{path}: clean")
-        elif check:
-            log(f"{path}: NOT CLEAN")
-            status = 1
-        else:
-            with open(path, "wb") as f:
-                f.write(result.data)
-            summarize(path, result)
-    return status
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Strip identifying metadata from STEP files.")
-    parser.add_argument("--staged", action="store_true", help="scrub STEP files in the git index")
-    parser.add_argument("--check", action="store_true", help="report only; change nothing")
-    parser.add_argument("files", nargs="*")
-    args = parser.parse_args()
-    if args.staged == bool(args.files) or (args.staged and args.check):
-        parser.error("give either --staged or one or more files")
-    return scrub_staged() if args.staged else scrub_files(args.files, args.check)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
