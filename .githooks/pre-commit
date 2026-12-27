@@ -1,0 +1,19 @@
+#!/bin/sh
+# Strip identifying metadata from staged STEP files. See the README.
+# Enable once per clone with: git config core.hooksPath .githooks
+
+hooks=$(dirname "$0")
+
+# Actually run each candidate: on Windows, "python3" may be a Microsoft Store
+# placeholder that exists but does not work.
+for python in python3 python py; do
+	if "$python" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+		exec "$python" "$hooks/step_scrub.py" --staged
+	fi
+done
+
+# Without Python, only commits that contain STEP files are a problem.
+if git diff --cached --name-only --diff-filter=ACMT | grep -qiE '\.(step|stp|p21)[a-z]*"?$'; then
+	echo "step-scrub: BLOCKED: Python 3.8+ is needed to scrub the staged STEP files" >&2
+	exit 1
+fi
