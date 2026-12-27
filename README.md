@@ -3,8 +3,15 @@
 A mount for the 32-key Stream Deck Module, with related software.
 
 - `cad/`: the assembly, exported as STEP
+- `companion-module-samsung-smarttv/`: Companion module for Samsung TVs, as a Git submodule
 
 ## Setup
+
+Clone with `--recurse-submodules`, or run this in an existing clone:
+
+```sh
+git submodule update --init
+```
 
 Turn on the pre-commit hook once in every clone. Git does not do this for you:
 
