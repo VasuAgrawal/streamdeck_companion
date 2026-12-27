@@ -2,7 +2,7 @@
 
 A mount for the 32-key Stream Deck Module, with related software.
 
-- `cad/`: the assembly, exported as STEP
+- `cad/`: the assembly as STEP, the printed plates as STL, and G-code for a Prusa MK3S
 - `companion-module-samsung-smarttv/`: Companion module for Samsung TVs, as a Git submodule
 
 ## Setup
