@@ -11,13 +11,50 @@ import zlib
 
 from scrub_common import Result, ScrubError, find_identity
 
-# Color profiles that ship with software. Others may be calibrations that name
-# a particular monitor or printer.
-STANDARD_PROFILES = (
-    "sRGB", "Adobe RGB (1998)", "Apple RGB", "ColorMatch RGB", "Display P3", "Image P3",
-    "ProPhoto RGB", "Generic RGB", "Generic Gray", "Dot Gain ", "Gray Gamma ",
-    "U.S. Web Coated (SWOP) v2", "Coated FOGRA39",
+# Color profiles that ship with software. Exact names (not arbitrary prefixes),
+# so a calibrated monitor profile like "sRGB - DELL U2720Q" is still blocked.
+STANDARD_PROFILE = re.compile(
+    r"^(?:"
+    r"sRGB(?: IEC61966-2\.1| built-in| Profile| v4(?:\.\d+)?(?: Preference| Appearance)?)?"
+    r"|Adobe RGB \(1998\)"
+    r"|Apple RGB"
+    r"|ColorMatch RGB"
+    r"|Display P3"
+    r"|Image P3"
+    r"|ProPhoto RGB"
+    r"|Generic RGB(?: Profile)?"
+    r"|Generic Gray(?: Gamma \d+(?:\.\d+)?| Profile)?"
+    r"|Dot Gain \d+%"
+    r"|Gray Gamma \d+(?:\.\d+)?"
+    r"|U\.S\. Web Coated \(SWOP\) v2"
+    r"|Coated FOGRA39(?: \(ISO 12647-2:2004\))?"
+    r")$"
 )
+# ICC tags that only appear in display calibration profiles (e.g. monitor serials).
+MONITOR_ICC_TAGS = frozenset((b"vcgt", b"mmod"))
+# Purely numeric ICC tag data types (curves, matrices, measurements) that cannot hold text.
+NUMERIC_ICC_TYPES = frozenset((
+    b"XYZ ", b"curv", b"para", b"sf32", b"view", b"meas", b"sig ",
+    b"mft1", b"mft2", b"mAB ", b"mBA ", b"cicp", b"chrm",
+))
+# Standard sRGB profiles include "http://www.iec.ch" in dmnd, so non-desc ICC tags
+# check for real file paths (not "p:/" inside "http://") and emails rather than bare URLs.
+ICC_TEXT_PATTERNS = (
+    ("a file path", re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))|\\\\\w|/(?:home|Users|mnt|media|Volumes)/")),
+    ("an email address", re.compile(r"[\w.+-]+@[\w-]+\.\w")),
+)
+EMAIL_PATTERNS = (
+    ("an email address", re.compile(r"[\w.+-]+@[\w-]+\.\w")),
+)
+UTF8_CHAR = (
+    rb"(?:[\x20-\x7e]"
+    rb"|\xc2[\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]"
+    rb"|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]"
+    rb"|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})"
+)
+UTF8_RUN = re.compile(UTF8_CHAR + rb"{3,}")
+PDF_UTF16_STRING = re.compile(rb"\(\xfe\xff((?:\\.|[^\\)])*)\)", re.S)
+PDF_ESCAPE = re.compile(rb"\\([0-7]{1,3}|.)")
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_KEEP = frozenset(
@@ -71,25 +108,160 @@ LAYER_NESTED = frozenset(b"Layr Lr16 Lr32".split())
 LAYER_EMBEDDED = frozenset(b"PlLd plLd SoLd SoLE lnkD lnk2 lnk3 lnkE".split())
 
 
-def check_profile(data):
-    """Raise ScrubError unless this is a well-known ICC color profile."""
-    name = None
-    try:
-        for i in range(struct.unpack_from(">I", data, 128)[0]):
-            tag, offset, size = struct.unpack_from(">4sII", data, 132 + 12 * i)
-            text = data[offset:offset + size]
-            if tag == b"desc" and text[:4] == b"desc":
-                name = text[12:].split(b"\0")[0].decode("latin-1")
-            elif tag == b"desc" and text[:4] == b"mluc":
-                length, start = struct.unpack_from(">II", text, 20)
-                name = text[start:start + length].decode("utf-16-be")
-    except (struct.error, UnicodeDecodeError):
-        pass
-    if name is None:
+def _unescape_pdf(raw):
+    """Undo PDF string escapes inside Photoshop Txt2 EngineData streams."""
+    simple = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}
+
+    def repl(m):
+        esc = m[1]
+        if esc[:1].isdigit():
+            return bytes([int(esc, 8) & 0xFF])
+        return simple.get(esc, esc)
+
+    return PDF_ESCAPE.sub(repl, raw)
+
+
+def scan_binary_text(data, terms, patterns=None):
+    """Return a description of any identifying text inside a binary block, or None."""
+    from scrub_common import IDENTITY_PATTERNS
+    if patterns is None:
+        patterns = IDENTITY_PATTERNS
+
+    # Photoshop Txt2 EngineData stores UTF-16BE inside PDF-escaped strings.
+    for m in PDF_UTF16_STRING.finditer(data):
+        raw = _unescape_pdf(m[1])
+        text = raw[:len(raw) - len(raw) % 2].decode("utf-16-be", "replace")
+        found = find_identity(text, terms, patterns)
+        if found:
+            return found
+
+    utf8_runs = [m.decode("utf-8") for m in UTF8_RUN.findall(data)]
+    be_runs = [m[1::2].decode("ascii") for m in re.findall(rb"(?:\0[\x20-\x7e]){3,}", data)]
+    le_runs = [m[0::2].decode("ascii") for m in re.findall(rb"(?:[\x20-\x7e]\0){3,}", data)]
+    runs = utf8_runs + be_runs + le_runs
+
+    # Short runs in binary data can look like "C:/" by chance, so require 8+ chars
+    # for paths/URLs, 6+ chars for emails, and 3+ chars for explicit identity terms.
+    found = (
+        find_identity("\n".join(r for r in runs if len(r) >= 8), terms, patterns)
+        or (find_identity("\n".join(r for r in runs if len(r) >= 6), terms, EMAIL_PATTERNS)
+            if any(lbl == "an email address" for lbl, _ in patterns) else None)
+        or find_identity("\n".join(runs), terms, patterns=())
+    )
+    if found or not terms:
+        return found
+
+    # Catch non-ASCII identity terms encoded in UTF-16BE or UTF-16LE at either alignment.
+    for codec in ("utf-16-be", "utf-16-le"):
+        for offset in (0, 1):
+            chunk = data[offset:len(data) - (len(data) - offset) % 2]
+            found = find_identity(chunk.decode(codec, "replace"), terms, patterns=())
+            if found:
+                return found
+    return None
+
+
+def _parse_icc_desc(body):
+    """Return (primary_names, extra_names) from an ICC desc/mluc tag body."""
+    if len(body) < 12:
         raise ScrubError("contains an unreadable color profile")
-    if not name.startswith(STANDARD_PROFILES):
-        raise ScrubError(f"contains the color profile {name!r}, which may identify a monitor "
-                         "or printer; convert the image to sRGB")
+    kind = body[:4]
+    if kind == b"desc":
+        ascii_len = struct.unpack_from(">I", body, 8)[0]
+        if ascii_len == 0 or 12 + ascii_len > len(body):
+            raise ScrubError("contains an unreadable color profile")
+        names = [body[12:12 + ascii_len].split(b"\0", 1)[0].decode("latin-1")]
+        pos = 12 + ascii_len
+        if pos + 8 <= len(body):
+            uni_len = struct.unpack_from(">I", body, pos + 4)[0]
+            pos += 8
+            if uni_len:
+                if pos + 2 * uni_len > len(body):
+                    raise ScrubError("contains an unreadable color profile")
+                s = body[pos:pos + 2 * uni_len].decode("utf-16-be").rstrip("\0")
+                if s:
+                    names.append(s)
+                pos += 2 * uni_len
+        if pos + 3 <= len(body):
+            sc_len = body[pos + 2]
+            if sc_len and pos + 3 + sc_len <= len(body):
+                s = body[pos + 3:pos + 3 + sc_len].split(b"\0", 1)[0].decode("latin-1")
+                if s:
+                    names.append(s)
+        return names, []
+    if kind == b"mluc":
+        if len(body) < 16:
+            raise ScrubError("contains an unreadable color profile")
+        count, rec_size = struct.unpack_from(">II", body, 8)
+        if count == 0 or rec_size < 12 or 16 + count * rec_size > len(body):
+            raise ScrubError("contains an unreadable color profile")
+        primary, extra = [], []
+        for j in range(count):
+            lang, length, start = struct.unpack_from(">2s2xII", body, 16 + j * rec_size)
+            if length % 2 or start + length > len(body):
+                raise ScrubError("contains an unreadable color profile")
+            s = body[start:start + length].decode("utf-16-be").rstrip("\0")
+            if j == 0 or lang.lower() == b"en":
+                primary.append(s)
+            else:
+                extra.append(s)
+        return primary, extra
+    raise ScrubError("contains an unreadable color profile")
+
+
+def check_profile(data, terms=()):
+    """Raise ScrubError unless this is a clean, well-known ICC color profile."""
+    if len(data) < 132:
+        raise ScrubError("contains an unreadable color profile")
+    hdr_size = struct.unpack_from(">I", data, 0)[0]
+    if hdr_size and hdr_size != len(data):
+        raise ScrubError("contains hidden data in its color profile")
+    count = struct.unpack_from(">I", data, 128)[0]
+    table_end = 132 + 12 * count
+    if count == 0 or table_end > len(data):
+        raise ScrubError("contains an unreadable color profile")
+
+    covered = bytearray(len(data))
+    covered[:table_end] = b"\1" * table_end
+    primary_names, extra_names = [], []
+    seen_desc = False
+    for i in range(count):
+        tag, offset, size = struct.unpack_from(">4sII", data, 132 + 12 * i)
+        if offset < table_end or offset + size > len(data):
+            raise ScrubError("contains an unreadable color profile")
+        if tag in MONITOR_ICC_TAGS:
+            raise ScrubError("contains monitor calibration data in its color profile; "
+                             "convert the image to sRGB")
+        covered[offset:offset + size] = b"\1" * size
+        body = data[offset:offset + size]
+        if tag in (b"desc", b"dscm"):
+            if tag == b"desc":
+                if seen_desc:
+                    raise ScrubError("contains an unreadable color profile")
+                seen_desc = True
+            try:
+                p, e = _parse_icc_desc(body)
+            except (struct.error, UnicodeDecodeError):
+                raise ScrubError("contains an unreadable color profile") from None
+            primary_names += p
+            extra_names += e
+        elif body[:4] not in NUMERIC_ICC_TYPES:
+            found = scan_binary_text(body, terms, ICC_TEXT_PATTERNS)
+            if found:
+                raise ScrubError(f"color profile contains {found}; convert the image to sRGB")
+
+    if not seen_desc or not primary_names:
+        raise ScrubError("contains an unreadable color profile")
+    for name in primary_names:
+        if not STANDARD_PROFILE.fullmatch(name):
+            raise ScrubError(f"contains the color profile {name!r}, which may identify a monitor "
+                             "or printer; convert the image to sRGB")
+    for name in extra_names:
+        found = find_identity(name, terms)
+        if found:
+            raise ScrubError(f"color profile contains {found}; convert the image to sRGB")
+    if any(b for b, used in zip(data, covered) if not used):
+        raise ScrubError("contains hidden data in its color profile")
 
 
 def scrub_png(data, terms=()):
@@ -97,20 +269,31 @@ def scrub_png(data, terms=()):
     if not data.startswith(PNG_SIGNATURE):
         raise ScrubError("not a PNG file")
     out, removed = [PNG_SIGNATURE], {}
-    pos, kind = len(PNG_SIGNATURE), None
+    pos, kind, first = len(PNG_SIGNATURE), None, True
     while kind != b"IEND":
         if pos + 12 > len(data):
             raise ScrubError("damaged or truncated PNG")
         length, kind = struct.unpack_from(">I4s", data, pos)
         end = pos + 12 + length
+        if end > len(data):
+            raise ScrubError("damaged or truncated PNG")
         chunk, body = data[pos:end], data[pos + 8:end - 4]
         if chunk[-4:] != struct.pack(">I", zlib.crc32(chunk[4:-4])):
             raise ScrubError("damaged or truncated PNG")
+        if first:
+            if kind != b"IHDR":
+                raise ScrubError("damaged or truncated PNG")
+            first = False
+        if kind == b"IEND" and length != 0:
+            raise ScrubError("contains hidden data in its IEND chunk")
         if kind == b"iCCP":
-            compressed = body.partition(b"\0")[2][1:]
+            _, sep, rest = body.partition(b"\0")
+            if not sep or not rest or rest[0] != 0:
+                raise ScrubError("contains an unreadable color profile")
+            compressed = rest[1:]
             unzip = zlib.decompressobj()
             try:
-                check_profile(unzip.decompress(compressed))
+                check_profile(unzip.decompress(compressed), terms)
             except zlib.error:
                 raise ScrubError("contains an unreadable color profile") from None
             if unzip.unused_data:
@@ -166,12 +349,7 @@ class PsdScrubber:
 
     def check_text(self, data):
         """Look for identifying text inside a binary block."""
-        ascii_runs = re.findall(rb"[\x20-\x7e]{3,}", data)
-        wide_runs = [m[1::2] for m in re.findall(rb"(?:\0[\x20-\x7e]){3,}", data)]
-        runs = [r.decode("ascii") for r in ascii_runs + wide_runs]
-        # Short runs in binary data can look like "C:/" by chance.
-        found = (find_identity("\n".join(r for r in runs if len(r) >= 8), self.terms)
-                 or find_identity("\n".join(runs), self.terms, patterns=()))
+        found = scan_binary_text(data, self.terms)
         if found:
             raise ScrubError(f"a text field contains {found}")
 
@@ -183,17 +361,25 @@ class PsdScrubber:
             r.take(min(-len(pattern.data) % 4, r.left()))
             pattern.take(12)  # version, color mode, size
             name = pattern.take(2 * pattern.number()).decode("utf-16-be", "replace")
-            found = find_identity(name, self.terms)
-            if found:
-                raise ScrubError(f"pattern name {name!r} contains {found}; rename the pattern")
+            self.add_name("pattern", name)
 
-    def add_layer_name(self, name):
+    def add_name(self, kind, name):
         name = name.rstrip("\0")
         found = find_identity(name, self.terms)
         if found:
-            raise ScrubError(f"layer name {name!r} contains {found}; rename the layer")
+            raise ScrubError(f"{kind} name {name!r} contains {found}; rename it")
         if name.strip():
             self.names[name] = None
+
+    def check_channel_names(self, data, unicode=False):
+        r = Reader(data)
+        while r.left():
+            if unicode:
+                chars = r.number(">I")
+                name = r.take(2 * chars).decode("utf-16-be", "replace")
+            else:
+                name = r.take(r.number("B")).decode("latin-1")
+            self.add_name("channel", name)
 
     def scrub(self, data):
         r = Reader(data)
@@ -239,17 +425,28 @@ class PsdScrubber:
             r.take(len(body) % 2)
             raw = r.data[start:r.pos]
             if number == PSD_VERSION_INFO:
+                if len(body) < 5:
+                    raise ScrubError("damaged or truncated PSD")
                 # Keep the "has a flattened image" flag; blank the program names.
                 body = struct.pack(">I", 1) + body[4:5] + bytes(8) + struct.pack(">I", 1)
-                out.append(b"8BIM" + struct.pack(">HH", number, 0) + sized(body) + b"\0")
+                out.append(b"8BIM" + struct.pack(">HH", number, 0) + sized(body) + bytes(len(body) % 2))
                 if out[-1] != raw:
                     self.removed["Photoshop version"] = None
             elif number in PSD_DROP:
                 self.removed[PSD_DROP[number]] = None
             elif number in PSD_KEEP or number == PSD_ICC_PROFILE:
-                self.check_text(name)
+                if name:
+                    self.add_name("resource", name.decode("latin-1"))
                 if number == PSD_ICC_PROFILE:
-                    check_profile(body)
+                    check_profile(body, self.terms)
+                elif number == 1006:
+                    self.check_channel_names(body, unicode=False)
+                elif number == 1045:
+                    self.check_channel_names(body, unicode=True)
+                elif number == 2999:
+                    pr = Reader(body)
+                    self.add_name("clipping path", pr.take(pr.number("B")).decode("latin-1"))
+                    self.check_text(pr.rest())
                 else:
                     self.check_text(body)
                 out.append(raw)
@@ -280,13 +477,17 @@ class PsdScrubber:
             start = extra.pos
             name = extra.take(extra.number("B"))
             extra.take(-(len(name) + 1) % 4)
-            self.add_layer_name(name.decode("latin-1"))
-            settings += extra.data[start:extra.pos] + self.blocks(extra, align=1)
+            self.add_name("layer", name.decode("latin-1"))
+            settings += extra.data[start:extra.pos] + self.blocks(extra, align=2)
             out += (bounds, struct.pack(">H", channels), channel_info, blending, sized(settings))
         out.append(r.take(pixel_bytes))
         if r.rest().strip(b"\0"):
             raise ScrubError("contains hidden data after its layers")
-        return b"".join(out) + r.rest()
+        result = b"".join(out)
+        pad = r.rest()
+        if (len(result) + len(pad)) % 2:
+            pad = bytes(len(result) % 2)
+        return result + pad
 
     def blocks(self, r, align):
         out = []
@@ -309,7 +510,7 @@ class PsdScrubber:
                 body = self.layer_info(body)
             elif key == b"luni":
                 length = struct.unpack_from(">I", body)[0]
-                self.add_layer_name(body[4:4 + 2 * length].decode("utf-16-be", "replace"))
+                self.add_name("layer", body[4:4 + 2 * length].decode("utf-16-be", "replace"))
             elif key in LAYER_PATTERNS:
                 self.check_patterns(body)
             elif key in LAYER_KEEP or key in LAYER_EMBEDDED:

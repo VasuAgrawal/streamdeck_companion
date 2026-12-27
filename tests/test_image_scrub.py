@@ -13,14 +13,24 @@ from scrub_common import ScrubError
 from scrub_image import PNG_SIGNATURE, scrub_png, scrub_psd
 
 
-def icc(name, wide=False):
+def icc(name, wide=False, extra_tags=(), tail=b"", hdr_size=0):
     """Build a minimal ICC profile with the given description."""
     if wide:
         text = name.encode("utf-16-be")
         desc = b"mluc" + struct.pack(">IIIHHII", 0, 1, 12, 0x656E, 0x5553, len(text), 28) + text
     else:
         desc = b"desc" + struct.pack(">II", 0, len(name) + 1) + name.encode() + b"\0"
-    return bytes(128) + struct.pack(">I4sII", 1, b"desc", 144, len(desc)) + desc
+    tags = [(b"desc", desc), *extra_tags]
+    offset = 132 + 12 * len(tags)
+    table, bodies = [], []
+    for tag, body in tags:
+        table.append(struct.pack(">4sII", tag, offset, len(body)))
+        pad = bytes(-len(body) % 4)
+        bodies.append(body + pad)
+        offset += len(body) + len(pad)
+    # Strip trailing padding after the last tag unless extra_tags has padding needed.
+    blob = struct.pack(">I", hdr_size) + bytes(124) + struct.pack(">I", len(tags)) + b"".join(table) + b"".join(bodies)
+    return blob + tail
 
 
 def chunk(kind, body=b""):
@@ -60,17 +70,35 @@ class PngTests(unittest.TestCase):
             out = scrub_png(png(iccp(b"SECRET", profile))).data
             self.assertEqual(out, png(iccp(b"ICC profile", profile)))
             self.assertEqual(scrub_png(out).data, out)
+        # Standard HP/Microsoft sRGB profiles carry http://www.iec.ch in dmnd and 4-byte zero padding.
+        real_like = icc(
+            "sRGB IEC61966-2.1",
+            extra_tags=[
+                (b"cprt", b"text\0\0\0\0Copyright (c) 1998 Hewlett-Packard Company\0"),
+                (b"dmnd", b"desc\0\0\0\0\0\0\0\x16IEC http://www.iec.ch\0"),
+            ],
+        )
+        self.assertEqual(scrub_png(png(iccp(b"ICC profile", real_like))).data,
+                         png(iccp(b"ICC profile", real_like)))
 
     def test_refuses_what_it_cannot_verify(self):
         cases = {
             "not a png": b"GIF89a",
             "truncated": CLEAN_PNG[:-6],
             "no end": CLEAN_PNG[:-12],
+            "missing ihdr": PNG_SIGNATURE + IEND,
+            "non-empty iend": PNG_SIGNATURE + IHDR + PIXELS + chunk(b"IEND", b"SECRET"),
             "bad checksum": CLEAN_PNG.replace(b"gAMA\0", b"gAMA\1"),
             "unknown required chunk": png(chunk(b"ZZZZ")),
             "monitor profile": png(iccp(b"x", icc("DELL U2720Q SECRET"))),
+            "prefixed monitor profile": png(iccp(b"x", icc("sRGB - DELL U2720Q"))),
+            "calibrated vcgt profile": png(iccp(b"x", icc("sRGB", extra_tags=[(b"vcgt", bytes(16))]))),
+            "monitor serial mmod profile": png(iccp(b"x", icc("Display P3", extra_tags=[(b"mmod", bytes(40))]))),
+            "identity in icc cprt": png(iccp(b"x", icc("sRGB", extra_tags=[(b"cprt", b"text\0\0\0\0jdoe@example.com\0")]))),
+            "hidden data in icc": png(iccp(b"x", icc("sRGB", tail=b"SECRET"))),
             "unreadable profile": png(iccp(b"x", b"junk")),
             "damaged profile": png(chunk(b"iCCP", b"x\0\0junk")),
+            "bad iccp method": png(chunk(b"iCCP", b"x\0\1" + zlib.compress(icc("sRGB")))),
             "data hidden after profile": png(iccp(b"x", icc("sRGB"), tail=b"SECRET")),
         }
         for label, data in cases.items():
@@ -164,18 +192,43 @@ class PsdTests(unittest.TestCase):
         self.assertEqual(scrub_psd(data).data, data)
 
     def test_blocks_identity_in_kept_text(self):
+        txt2_escaped_path = (b"(\xfe\xff" + "C:\\Users\\x\\a".encode("utf-16-be").replace(b"\\", b"\\\\") + b")")
+        txt2_non_ascii = b"(\xfe\xff" + "by zo\u00eb".encode("utf-16-be") + b")"
         cases = {
             "layer name": psd(info=layer_info("JDoe logo")),
             "unicode layer name": psd(info=layer_info("zo\u00eb logo")),
             "text layer": psd(info=layer_info(blocks=block(b"TySh", b"\0" + wide("by jdoe!")[3:]))),
+            "unicode text layer": psd(info=layer_info(blocks=block(b"TySh", wide("by zo\u00eb!")))),
+            "utf16le in block": psd(info=layer_info(blocks=block(b"lfx2", "by zo\u00eb!".encode("utf-16-le")))),
+            "txt2 escaped path": psd(info=layer_info(blocks=block(b"Txt2", txt2_escaped_path + bytes(len(txt2_escaped_path) % 2)))),
+            "txt2 unicode": psd(info=layer_info(blocks=block(b"Txt2", txt2_non_ascii + bytes(len(txt2_non_ascii) % 2)))),
             "path in effect": psd(info=layer_info(blocks=block(b"lfx2", b"C:\\work\\a.pat "))),
+            "short email in effect": psd(info=layer_info(blocks=block(b"lfx2", b"a@b.co"))),
             "pattern name": psd(doc_blocks=pattern("jdoe dots")),
             "channel name": psd(resources=resource(1006, b"\x04jdoe")),
+            "unicode channel name": psd(resources=resource(1045, wide("zo\u00eb alpha"))),
+            "clipping path name": psd(resources=resource(2999, b"\x06a@b.co")),
             "saved path name": psd(resources=resource(2000, bytes(26), name=b"jdoe")),
+            "icc term": psd(resources=resource(1039, icc("sRGB", extra_tags=[(b"cprt", b"text\0\0\0\0by jdoe\0")]))),
         }
         for label, data in cases.items():
             with self.subTest(label), self.assertRaisesRegex(ScrubError, "contains"):
                 scrub_psd(data, ["jdoe", "zo\u00eb"])
+
+    def test_odd_length_per_layer_block_and_kept_resource_names(self):
+        # Odd-length per-layer block (length=5 + 1 pad byte) is handled without breaking alignment.
+        odd_drop = b"8BIMshmd" + sized(b"12345") + b"\0"
+        dirty = psd(
+            resources=VERSION + RESOLUTION + resource(1006, b"\x05Alpha") + resource(2000, bytes(26), name=b"Outline"),
+            info=layer_info(blocks=odd_drop + block(b"lyid", bytes(4))),
+        )
+        clean = psd(
+            resources=VERSION + RESOLUTION + resource(1006, b"\x05Alpha") + resource(2000, bytes(26), name=b"Outline"),
+            info=layer_info(blocks=block(b"lyid", bytes(4))),
+        )
+        result = scrub_psd(dirty)
+        self.assertEqual(result.data, clean)
+        self.assertEqual(result.names, ["Alpha", "Outline", "Layer 1"])
 
     def test_refuses_what_it_cannot_verify(self):
         cases = {
@@ -183,10 +236,12 @@ class PsdTests(unittest.TestCase):
             "psb": psd().replace(b"8BPS\0\1", b"8BPS\0\2"),
             "truncated": psd()[:-1],
             "truncated in layers": psd()[:120],
+            "truncated version info": psd(resources=resource(1057, b"\0\0\0\1")),
             "unknown resource": psd(resources=resource(4242, b"SECRET")),
             "unknown layer block": psd(info=layer_info(blocks=block(b"zzzz", b"SECRET"))),
             "smart object": psd(doc_blocks=block(b"lnk2", b"SECRET")),
             "monitor profile": psd(resources=resource(1039, icc("DELL U2720Q SECRET"))),
+            "prefixed monitor profile": psd(resources=resource(1039, icc("sRGB - DELL U2720Q"))),
             "data after image": psd(composite=COMPOSITE + b"SECRET"),
             "data after layers": psd(info=layer_info(pixels=LAYER_PIXELS + b"SECRET")),
             "zipped image": psd(composite=b"\0\2SECRET"),
